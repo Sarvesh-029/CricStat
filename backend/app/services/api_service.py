@@ -1,15 +1,33 @@
-"""OpenCricket API v1 client.
+"""CricAPI service layer.
 
-Authentication: Authorization: Bearer <OPENCRICKET_API_KEY>
-Response envelope: {"data": ..., "meta": {...}} or {"error": {...}, "meta": {...}}.
-Official contract: https://opencricketapi.com/openapi.json
+All HTTP interaction with the external Cricket API lives here. The rest of the
+application never calls the network directly, which keeps authentication,
+pagination, retries, and rate-limit handling in one place.
+
+CricAPI reference (https://www.cricapi.com/):
+  Base URL: https://api.cricapi.com/v1
+  Auth:     ?apikey=<KEY> on every request
+  Common endpoints used by CricStat:
+    /series          - list series (filter by name containing "IPL")
+    /series_info     - matches & squads for a series (?id=<series_id>)
+    /match_info      - single match metadata (?id=<match_id>)
+    /match_scorecard - full scorecard for a match (?id=<match_id>)
+    /players         - player search (?search=<name>, ?offset=)
+    /player_info     - player profile (?id=<player_id>)
+    /currentMatches  - live/recent matches
+    /matches         - upcoming/past matches list
+
+NOTE: CricAPI's free tier is heavily rate-limited (~100 calls/day) and does
+not guarantee ball-by-ball data. Where an endpoint is unavailable or returns
+insufficient data, CricStat marks the affected metric as unavailable rather
+than fabricating values.
 """
 
 from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Optional
 
 import requests
 from requests import Response
@@ -17,170 +35,139 @@ from requests import Response
 from ..config import settings
 
 logger = logging.getLogger(__name__)
-_RETRYABLE = {500, 502, 503, 504}
+
+# HTTP status codes worth retrying.
+_RETRYABLE = {429, 500, 502, 503, 504}
 
 
-class OpenCricketError(Exception):
-    """Raised for OpenCricket authentication, plan, quota, or response errors."""
+class CricAPIError(Exception):
+    """Raised when the API returns an error or an unexpected payload."""
 
 
-class OpenCricketClient:
-    def __init__(
-        self,
-        base_url: str | None = None,
-        api_key: str | None = None,
-        timeout: int = 30,
-        session: requests.Session | None = None,
-    ):
-        self.base_url = (base_url or settings.opencricket_base_url).rstrip("/")
-        self.api_key = api_key if api_key is not None else settings.opencricket_api_key
+class CricAPIClient:
+    def __init__(self, base_url: Optional[str] = None, api_key: Optional[str] = None, timeout: int = 30):
+        self.base_url = (base_url or settings.cricapi_base_url).rstrip("/")
+        self.api_key = api_key if api_key is not None else settings.cricapi_api_key
         self.timeout = timeout
-        self._session = session or requests.Session()
+        self._session = requests.Session()
 
-    def _request(self, endpoint: str, params: dict[str, Any] | None = None, retries: int = 3) -> dict:
-        if not self.api_key:
-            raise OpenCricketError(
-                "OPENCRICKET_API_KEY is not configured. Add it to backend/.env."
+    # ------------------------------------------------------------------ #
+    # Low-level
+    # ------------------------------------------------------------------ #
+    def _request(self, endpoint: str, params: Optional[dict] = None, retries: int = 3) -> dict:
+        if not settings.has_api_key and not self.api_key:
+            raise CricAPIError(
+                "No CricAPI key configured. Set CRICAPI_API_KEY in backend/.env. "
+                "See backend/.env.example."
             )
 
+        params = dict(params or {})
+        params["apikey"] = self.api_key
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        headers = {"Authorization": f"Bearer {self.api_key}", "Accept": "application/json"}
-        last_error: Exception | None = None
 
+        last_exc: Optional[Exception] = None
         for attempt in range(1, retries + 1):
             try:
-                response: Response = self._session.get(
-                    url, params=params or {}, headers=headers, timeout=self.timeout
-                )
-            except requests.RequestException as exc:
-                last_error = exc
-                logger.warning("OpenCricket network error on %s (%s/%s): %s", endpoint, attempt, retries, exc)
-                if attempt < retries:
-                    time.sleep(min(2 ** attempt, 8))
+                resp: Response = self._session.get(url, params=params, timeout=self.timeout)
+            except requests.RequestException as exc:  # network / timeout
+                last_exc = exc
+                logger.warning("Network error on %s (attempt %d/%d): %s", endpoint, attempt, retries, exc)
+                time.sleep(min(2 ** attempt, 8))
                 continue
 
+            if resp.status_code in _RETRYABLE:
+                # Respect Retry-After if present.
+                retry_after = resp.headers.get("Retry-After")
+                wait = int(retry_after) if retry_after and retry_after.isdigit() else min(2 ** attempt, 8)
+                logger.warning("HTTP %s on %s (attempt %d/%d); retrying in %ss", resp.status_code, endpoint, attempt, retries, wait)
+                time.sleep(wait)
+                last_exc = CricAPIError(f"HTTP {resp.status_code}")
+                continue
+
+            if resp.status_code != 200:
+                raise CricAPIError(f"HTTP {resp.status_code} for {endpoint}: {resp.text[:300]}")
+
             try:
-                payload = response.json()
+                payload = resp.json()
             except ValueError as exc:
-                raise OpenCricketError(
-                    f"OpenCricket returned non-JSON data for {endpoint} (HTTP {response.status_code})."
-                ) from exc
+                raise CricAPIError(f"Invalid JSON from {endpoint}: {exc}") from exc
 
             if not isinstance(payload, dict):
-                raise OpenCricketError(f"Unexpected OpenCricket response type for {endpoint}.")
+                raise CricAPIError(f"Unexpected response shape from {endpoint}")
 
-            if response.status_code == 429:
-                error = payload.get("error") or {}
-                code = error.get("code", "rate_limited")
-                message = error.get("message", "Request quota or rate limit exceeded.")
-                if code == "monthly_quota_exceeded":
-                    raise OpenCricketError(
-                        f"OpenCricket monthly quota exhausted: {message}"
-                    )
-                if attempt < retries:
-                    retry_after = response.headers.get("Retry-After", "2")
-                    try:
-                        wait = max(1, min(int(retry_after), 60))
-                    except ValueError:
-                        wait = min(2 ** attempt, 8)
-                    logger.warning("OpenCricket rate limited %s; retrying in %ss", endpoint, wait)
-                    time.sleep(wait)
-                    continue
-                raise OpenCricketError(f"OpenCricket rate limit exceeded: {message}")
+            status = str(payload.get("status", "")).lower()
+            if status and status != "success":
+                reason = payload.get("reason") or payload.get("message") or "unknown error"
+                raise CricAPIError(f"CricAPI error on {endpoint}: {reason}")
 
-            if response.status_code >= 500 and response.status_code in _RETRYABLE:
-                last_error = OpenCricketError(f"HTTP {response.status_code}")
-                if attempt < retries:
-                    time.sleep(min(2 ** attempt, 8))
-                    continue
-
-            if not response.ok:
-                error = payload.get("error") or {}
-                code = error.get("code", "http_error")
-                message = error.get("message") or response.text[:300]
-                if response.status_code == 403 and code == "plan_restriction":
-                    raise OpenCricketError(
-                        "This data requires the OpenCricket Developer plan. "
-                        "Starter only provides matches from the last 12 months. "
-                        f"Provider message: {message}"
-                    )
-                if response.status_code == 401:
-                    raise OpenCricketError(
-                        "OpenCricket rejected the API key. Check OPENCRICKET_API_KEY in backend/.env."
-                    )
-                raise OpenCricketError(
-                    f"OpenCricket {endpoint} failed (HTTP {response.status_code}, {code}): {message}"
-                )
-
-            if "error" in payload:
-                error = payload.get("error") or {}
-                raise OpenCricketError(
-                    f"OpenCricket {error.get('code', 'error')}: {error.get('message', 'Unknown API error')}"
-                )
-            if "data" not in payload or "meta" not in payload:
-                raise OpenCricketError(
-                    f"Unexpected OpenCricket envelope for {endpoint}: expected data and meta."
-                )
             return payload
 
-        raise OpenCricketError(f"OpenCricket request failed after {retries} attempts: {last_error}")
+        raise CricAPIError(f"Failed to fetch {endpoint} after {retries} attempts: {last_exc}")
 
+    # ------------------------------------------------------------------ #
+    # Endpoints
+    # ------------------------------------------------------------------ #
+    def series_list(self, offset: int = 0, search: Optional[str] = None) -> dict:
+        params = {"offset": offset}
+        if search:
+            params["search"] = search
+        return self._request("series", params=params)
+
+    def series_info(self, series_id: str, offset: int = 0) -> dict:
+        return self._request("series_info", params={"id": series_id, "offset": offset})
+
+    def match_info(self, match_id: str) -> dict:
+        return self._request("match_info", params={"id": match_id})
+
+    def match_scorecard(self, match_id: str) -> dict:
+        return self._request("match_scorecard", params={"id": match_id})
+
+    def players(self, search: Optional[str] = None, offset: int = 0) -> dict:
+        params = {"offset": offset}
+        if search:
+            params["search"] = search
+        return self._request("players", params=params)
+
+    def player_info(self, player_id: str) -> dict:
+        return self._request("player_info", params={"id": player_id})
+
+    def current_matches(self, offset: int = 0) -> dict:
+        return self._request("currentMatches", params={"offset": offset})
+
+    def matches_list(self, offset: int = 0) -> dict:
+        return self._request("matches", params={"offset": offset})
+
+    # ------------------------------------------------------------------ #
+    # Helpers
+    # ------------------------------------------------------------------ #
     @staticmethod
     def extract_data(payload: dict) -> Any:
-        return payload.get("data", [])
+        """Return the ``data`` field, tolerating list/dict shapes."""
+        return payload.get("data", payload)
 
-    def competitions(self) -> dict:
-        return self._request("competitions")
+    def fetch_all_pages(self, fetcher, *args, **kwargs) -> list:
+        """Generic paginator for endpoints that return {data:[...], ...}.
 
-    def matches(self, competition: str, season: str, limit: int = 100, cursor: str | None = None) -> dict:
-        params: dict[str, Any] = {
-            "competition": competition,
-            "season": season,
-            "limit": min(max(limit, 1), 100),
-        }
-        if cursor:
-            params["cursor"] = cursor
-        return self._request("matches", params=params)
-
-    def match(self, match_id: str) -> dict:
-        return self._request(f"matches/{match_id}")
-
-    def scorecard(self, match_id: str, innings: int | None = None) -> dict:
-        params = {"innings": innings} if innings is not None else None
-        return self._request(f"matches/{match_id}/scorecard", params=params)
-
-    def deliveries(
-        self,
-        match_id: str,
-        innings: int = 1,
-        over_from: int = 1,
-        over_to: int = 500,
-        cursor: str | None = None,
-    ) -> dict:
-        params: dict[str, Any] = {
-            "innings": innings,
-            "over_from": over_from,
-            "over_to": over_to,
-        }
-        if cursor:
-            params["cursor"] = cursor
-        return self._request(f"matches/{match_id}/deliveries", params=params)
-
-    def iter_matches(self, competition: str, season: str, limit: int = 100):
-        """Yield all matches in a season using OpenCricket's opaque cursor."""
-        cursor = None
-        seen_cursors: set[str] = set()
-        while True:
-            payload = self.matches(competition, season, limit=limit, cursor=cursor)
-            rows = self.extract_data(payload)
-            if not isinstance(rows, list):
-                raise OpenCricketError("OpenCricket matches.data must be an array.")
-            for row in rows:
-                yield row
-            next_cursor = (payload.get("meta") or {}).get("next_cursor")
-            if not next_cursor:
+        Stops when an empty page is returned or a page smaller than the
+        previous full page. Hard-capped to avoid runaway calls on free tier.
+        """
+        results: list = []
+        offset = 0
+        page_size = kwargs.pop("page_size", 50)
+        for _ in range(200):  # safety cap
+            kwargs["offset"] = offset
+            payload = fetcher(*args, **kwargs)
+            data = self.extract_data(payload)
+            if isinstance(data, dict):
+                # Some endpoints nest lists under a key.
+                for key in ("list", "matches", "players", "series", "info"):
+                    if isinstance(data.get(key), list):
+                        data = data[key]
+                        break
+            if not isinstance(data, list) or not data:
                 break
-            if next_cursor in seen_cursors:
-                raise OpenCricketError("OpenCricket returned a repeated pagination cursor; stopping to avoid a loop.")
-            seen_cursors.add(next_cursor)
-            cursor = next_cursor
+            results.extend(data)
+            if len(data) < page_size:
+                break
+            offset += len(data)
+        return results
