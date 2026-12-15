@@ -37,11 +37,13 @@ def aggregate_batting(batting_df: pd.DataFrame) -> pd.DataFrame:
     df = batting_df.copy()
     for col in ("runs", "balls", "fours", "sixes"):
         df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0).astype(int)
-    df["dismissed"] = (~df.get("not_out", False).fillna(False).astype(bool)).astype(int)
-    # if dismissal text present, treat as dismissed
-    if "dismissal" in df.columns:
-        notout_mask = df["dismissal"].astype(str).str.lower().str.contains("not out", na=False)
+    if "not_out" in df.columns:
+        df["dismissed"] = (~df["not_out"].fillna(False).astype(bool)).astype(int)
+    elif "dismissal" in df.columns:
+        notout_mask = df["dismissal"].astype(str).str.lower().str.contains("not out|retired hurt", na=False)
         df["dismissed"] = (~notout_mask).astype(int)
+    else:
+        df["dismissed"] = 1
 
     g = df.groupby(["player", "player_id"], dropna=False, as_index=False).agg(
         innings=("player", "size"),
@@ -65,11 +67,10 @@ def aggregate_batting(batting_df: pd.DataFrame) -> pd.DataFrame:
     g["boundary_percentage"] = [
         boundary_percentage(br, tr) for br, tr in zip(boundary_runs, g["runs"])
     ]
-    g["highest_score"] = df.groupby(["player", "player_id"])["runs"].max().values if "runs" in df else None
-    # centuries / half-centuries
+    # centuries / half-centuries / highest score
     df["is_century"] = df["runs"] >= 100
     df["is_fifty"] = (df["runs"] >= 50) & (df["runs"] < 100)
-    agg2 = df.groupby(["player", "player_id"], as_index=False).agg(
+    agg2 = df.groupby(["player", "player_id"], dropna=False, as_index=False).agg(
         centuries=("is_century", "sum"),
         half_centuries=("is_fifty", "sum"),
         highest_score=("runs", "max"),

@@ -13,7 +13,8 @@ from typing import Optional
 
 import pandas as pd
 
-PROCESSED_DIR = os.path.join("data", "processed")
+_BACKEND_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+PROCESSED_DIR = os.path.join(_BACKEND_DIR, "data", "processed")
 
 _CACHE: dict[str, pd.DataFrame] = {}
 _LOCK = threading.Lock()
@@ -31,11 +32,13 @@ def load(name: str) -> pd.DataFrame:
         if name in _CACHE:
             return _CACHE[name].copy()
         path = _path(name)
-        if not os.path.exists(path):
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
             df = pd.DataFrame()
         else:
             try:
                 df = pd.read_csv(path)
+            except pd.errors.EmptyDataError:
+                df = pd.DataFrame()
             except Exception:
                 df = pd.DataFrame()
         _CACHE[name] = df

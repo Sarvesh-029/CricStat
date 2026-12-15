@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pandas as pd
 from fastapi import APIRouter, HTTPException, Query
 
 from ..services.batting_analysis import batting_leaderboard

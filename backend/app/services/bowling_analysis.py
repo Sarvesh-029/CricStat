@@ -53,17 +53,21 @@ def aggregate_bowling(bowling_df: pd.DataFrame) -> pd.DataFrame:
     g["bowling_average"] = g.apply(lambda r: bowling_average(r["runs_conceded"], r["wickets"]), axis=1)
     g["economy"] = g.apply(lambda r: bowling_economy(r["runs_conceded"], r["legal_balls"]), axis=1)
     g["bowling_strike_rate"] = g.apply(lambda r: bowling_strike_rate(r["legal_balls"], r["wickets"]), axis=1)
-    # best figures
+    # best figures (most wickets, tie-broken by fewest runs conceded)
     if "runs_conceded" in df.columns and "wickets" in df.columns:
-        idx = df.groupby(["player", "player_id"])["wickets"].idxmax()
-        best = df.loc[idx, ["player", "player_id", "wickets", "runs_conceded"]].copy()
-        best["best_figures"] = best.apply(lambda r: f"{int(r['wickets'])}/{int(r['runs_conceded'])}", axis=1)
+        best_sorted = df.sort_values(
+            ["wickets", "runs_conceded"], ascending=[False, True]
+        )
+        best = best_sorted.groupby(["player", "player_id"], dropna=False, as_index=False).first()
+        best["best_figures"] = best.apply(
+            lambda r: f"{int(r['wickets'])}/{int(r['runs_conceded'])}", axis=1
+        )
         g = g.merge(best[["player", "player_id", "best_figures"]], on=["player", "player_id"], how="left")
     # 4w / 5w hauls
     hauls = df.copy()
     hauls["is_4w"] = hauls["wickets"] >= 4
     hauls["is_5w"] = hauls["wickets"] >= 5
-    h = hauls.groupby(["player", "player_id"], as_index=False).agg(
+    h = hauls.groupby(["player", "player_id"], dropna=False, as_index=False).agg(
         four_wicket_hauls=("is_4w", "sum"),
         five_wicket_hauls=("is_5w", "sum"),
     )
