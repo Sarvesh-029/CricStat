@@ -44,5 +44,6 @@ def health():
     return {
         "status": "ok",
         "app": "CricStat",
+        "data_source": settings.data_source,
         "api_key_configured": settings.has_api_key,
     }
